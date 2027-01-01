@@ -1110,10 +1110,19 @@ impl CaptureGraph {
                 return Err("ISampleGrabber QI failed".into());
             };
 
-            // ISampleGrabber slots (IUnknown 0-2):
-            //  3 SetCallback(cb, which)  4 SetMediaType(pmt)  5 GetConnectedMediaType(ppmt)
-            //  6 SetBufferSamples(b)     7 GetCurrentBuffer(*size, *mut void)
-            //  8 GetCurrentSample(**)    9 SetOneShot(b)      10 MediaEvent
+            // ISampleGrabber slots (IUnknown 0-2), per qedit.h:
+            //  3 SetOneShot(b)  4 SetMediaType(pmt)  5 GetConnectedMediaType(pmt)
+            //  6 SetBufferSamples(b)  7 GetCurrentBuffer(*size, *buf)
+            //  8 GetCurrentSample(**)  9 SetCallback(cb, which)
+            //
+            // CRITICAL (v0.1.5-v0.1.9 "Waiting for frames…" on real cameras):
+            // SetCallback was called at slot 3 — which is SetOneShot! The
+            // callback was NEVER registered (one-shot mode was silently
+            // enabled instead), so BufferCB could never fire: graph runs,
+            // camera LED on, zero frames, zero drop logs. Verified against
+            // qedit.h method order (SetOneShot, SetMediaType,
+            // GetConnectedMediaType, SetBufferSamples, GetCurrentBuffer,
+            // GetCurrentSample, SetCallback).
             //
             // Do NOT force RGB24 here up-front (the previous behaviour):
             // SetMediaType(RGB24) makes ConnectDirect demand RGB24 from the
@@ -1147,8 +1156,8 @@ impl CaptureGraph {
                 false,
             ));
             let cb = crate::grabber::create_callback(state.clone());
-            // which = 1 (BufferCB)
-            let hr = comx::call2(sg, 3, cb as usize, 1);
+            // which = 1 (BufferCB); SetCallback is slot 9 (see above).
+            let hr = comx::call2(sg, 9, cb as usize, 1);
             // The grabber AddRef'd the callback; drop our initial reference.
             comx::release(cb);
             log_stage("SampleGrabber SetCallback(BufferCB)", hr);

@@ -1949,6 +1949,11 @@ fn draw_auto_toggle(dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, on: bool
         } else {
             (38, 48, 61)
         };
+        // Erase the native button face first: the toggle only paints the
+        // pill+knob+text, so whatever is outside them showed the light
+        // themed button background (the "white Auto box" bug). The props
+        // panel behind toggles is C_CARD.
+        fill_rect_color(hdc, &rc, C_CARD);
         // Fill-only pill: no outline pen.
         rounded_fill(hdc, &pill, fill, pill_h);
         let knob_r = sc(7);
