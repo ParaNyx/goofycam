@@ -1338,22 +1338,44 @@ impl CaptureGraph {
             // NOTE: formattype may be VideoInfo2 here too — use the layout-
             // aware reader (the old code only accepted VideoInfo and read
             // garbage dimensions for VideoInfo2 connections).
+            //
+            // CRITICAL (v0.1.5/v0.1.6 crash on real cameras): per Microsoft
+            // docs, GetConnectedMediaType takes `AM_MEDIA_TYPE *pType` — a
+            // CALLER-ALLOCATED struct it copies into. The old code passed
+            // `AM_MEDIA_TYPE**`, so the grabber wrote 88 bytes over an
+            // 8-byte stack slot; only reachable when a connect actually
+            // succeeds (real camera), hence deterministic AV after
+            // "source->grabber connected" on hardware, never on the virtual
+            // cams here (their connects fail first).
             let (mut vw, mut vh) = (width.max(16), height.max(16));
-            let mut conn: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+            let mut conn = AM_MEDIA_TYPE::default();
             let hr_conn = comx::call1(sg, 5, &mut conn as *mut _ as usize);
             log_stage("GetConnectedMediaType", hr_conn);
-            if hr_conn.is_ok() && !conn.is_null() {
-                let m = &*conn;
+            if hr_conn.is_ok() {
                 if graph_debug() {
                     eprintln!("[graphtest] connected type major={} sub={} fmt={} cb={}",
-                        guid_label(&m.majortype), guid_label(&m.subtype), guid_label(&m.formattype), m.cbFormat);
+                        guid_label(&conn.majortype), guid_label(&conn.subtype), guid_label(&conn.formattype), conn.cbFormat);
                 }
-                if let Some(f) = parse_media_format(m, 0) {
+                if let Some(f) = parse_media_format(&conn, 0) {
                     vw = f.width;
                     vh = f.height;
-                    state.top_down.store(format_is_top_down(m), std::sync::atomic::Ordering::Relaxed);
+                    state.top_down.store(format_is_top_down(&conn), std::sync::atomic::Ordering::Relaxed);
                 }
-                free_media_type(conn);
+                // Caller owns the copied struct (ours, on the stack); only
+                // the format block inside it is CoTaskMem and must be freed.
+                if !conn.pbFormat.is_null() {
+                    windows::Win32::System::Com::CoTaskMemFree(Some(conn.pbFormat as *const c_void));
+                    conn.pbFormat = std::ptr::null_mut();
+                }
+                // pUnk in the copied struct is NOT ours to release blindly:
+                // GetConnectedMediaType copies the pin's type without an
+                // AddRef contract we can rely on across drivers — drop the
+                // local handle WITHOUT releasing (leak-at-exit is harmless
+                // here; releasing a borrowed pointer is not).
+                let _ = std::mem::replace(
+                    &mut conn.pUnk,
+                    std::mem::ManuallyDrop::new(None),
+                );
             }
             state.width.store(vw, std::sync::atomic::Ordering::Relaxed);
             state.height.store(vh, std::sync::atomic::Ordering::Relaxed);
