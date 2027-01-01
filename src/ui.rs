@@ -621,10 +621,17 @@ impl AppState {
         match CaptureGraph::build(&bound.filter, w, h) {
             Ok(graph) => {
                 self.graph = Some(graph);
-                match self.graph.as_ref().unwrap().run() {
+                let run_res = match self.graph.as_ref() {
+                    Some(g) => g.run(),
+                    None => Err("graph missing after build".to_string()),
+                };
+                match run_res {
                     Ok(()) => {
                         self.running = true;
-                        let g = self.graph.as_ref().unwrap();
+                        let g = match self.graph.as_ref() {
+                            Some(g) => g,
+                            None => return,
+                        };
                         self.set_status(&format!(
                             "Preview running — {}×{} {}.",
                             g.video_width,
@@ -885,11 +892,12 @@ fn write_bmp(path: &str, f: &Frame) -> std::io::Result<()> {
     // wrote negative height via signed i32 above? h as i32 positive = bottom-up).
     // We stored positive h, so emit rows bottom-first BGR.
     for y in (0..h as usize).rev() {
-        let r = &f.rgb[y * w as usize * 3..(y + 1) * w as usize * 3];
-        for px in r.chunks_exact(3) {
-            buf.push(px[2]);
-            buf.push(px[1]);
-            buf.push(px[0]);
+        if let Some(r) = f.rgb.get(y * w as usize * 3..(y + 1) * w as usize * 3) {
+            for px in r.chunks_exact(3) {
+                buf.push(px[2]);
+                buf.push(px[1]);
+                buf.push(px[0]);
+            }
         }
         for _ in (w as usize * 3)..row {
             buf.push(0);
@@ -2508,14 +2516,16 @@ unsafe fn paint_preview(hwnd: HWND, hdc: HDC) {
     let sy = (frame.height - sh) / 2;
 
     // Build an aligned copy for the top-down DIB below (rows must be
-    // DWORD-aligned; packed RGB24 rows usually aren't).
+    // DWORD-aligned; packed RGB24 rows usually aren't). Bounds-checked:
+    // a frame whose buffer is shorter than width*height*3 (driver format
+    // mismatch) renders blank rows instead of panicking.
     let stride = ((frame.width * 3 + 3) & !3) as usize;
     let mut aligned = vec![0u8; stride * frame.height.max(0) as usize];
-    for y in 0..frame.height as usize {
-        let _ = y;
-    }
-    for y in 0..(frame.height as usize) {
-        let srow = &frame.rgb[y * frame.width as usize * 3..(y + 1) * frame.width as usize * 3];
+    let row_bytes = (frame.width.max(0) as usize) * 3;
+    for y in 0..(frame.height.max(0) as usize) {
+        let Some(srow) = frame.rgb.get(y * row_bytes..y * row_bytes + row_bytes) else {
+            break;
+        };
         let drow = &mut aligned[y * stride..y * stride + srow.len()];
         drow.copy_from_slice(srow);
         // swap R<->B for DIB (DIB expects BGR)
@@ -3248,6 +3258,27 @@ fn setup_combo(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
 }
 
 // --- Entry -----------------------------------------------------------------
+
+/// Friendly fatal-error dialog (shown when the UI thread panics — see the
+/// catch_unwind wrapper in main). Best effort; never panics itself.
+pub(crate) fn show_fatal_dialog() {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_OK,
+        };
+        let text: Vec<u16> = "GoofyCam ran into a problem and had to close.\n\nDetails were written to:\n%LOCALAPPDATA%\\GoofyCam\\crash.log\n\nIf it keeps happening, please share that file with the developer."
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let cap: Vec<u16> = "GoofyCam".encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(cap.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
 
 pub(crate) fn run() {
     unsafe {

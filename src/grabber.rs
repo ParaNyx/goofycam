@@ -162,14 +162,19 @@ unsafe extern "system" fn buffer_cb_impl(
     if (len as usize) < need {
         return S_OK;
     }
-    let src = std::slice::from_raw_parts(buf, need);
+    // Only read within the delivered buffer length (a driver negotiating a
+    // different format than expected must never cause an out-of-bounds read).
+    let avail = (len as usize).min(need);
+    let src = std::slice::from_raw_parts(buf, avail);
     let top_down = obj.state.top_down.load(Ordering::Relaxed);
     let mut rgb = vec![0u8; wu * hu * 3];
     for y in 0..hu {
         // Grabber RGB24 buffers are usually bottom-up (positive biHeight):
         // buffer row 0 is the last image row. Top-down formats skip the flip.
         let src_row = if top_down { y } else { hu - 1 - y };
-        let srow = &src[src_row * stride..src_row * stride + wu * 3];
+        let Some(srow) = src.get(src_row * stride..src_row * stride + wu * 3) else {
+            continue;
+        };
         let drow = &mut rgb[y * wu * 3..(y + 1) * wu * 3];
         for (dst, s) in drow.chunks_exact_mut(3).zip(srow.chunks_exact(3)) {
             dst[0] = s[2]; // R

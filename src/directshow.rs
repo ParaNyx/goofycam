@@ -435,6 +435,15 @@ const VID_PROPS: [VidCtrl; 10] = [
     VidCtrl::Gain,
 ];
 
+/// Normalize a driver-reported range: some drivers return min > max,
+/// step = 0, or a default/current outside [min, max] — all of which would
+/// break slider math (and `i32::clamp` panics when min > max).
+fn normalize_range(min: i32, max: i32, step: i32, default: i32, value: i32) -> (i32, i32, i32, i32, i32) {
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    let step = if step <= 0 { 1 } else { step };
+    (lo, hi, step, default.clamp(lo, hi), value.clamp(lo, hi))
+}
+
 pub(crate) fn read_properties(filter: &IBaseFilter) -> Vec<PropertyInfo> {
     let mut out = Vec::new();
     unsafe {
@@ -442,14 +451,15 @@ pub(crate) fn read_properties(filter: &IBaseFilter) -> Vec<PropertyInfo> {
             for c in CAM_PROPS {
                 if let Some((mn, mx, step, def, caps)) = iface.get_range(c as i32) {
                     if let Some((v, f)) = iface.get(c as i32) {
+                        let (lo, hi, st, def2, val) = normalize_range(mn, mx, step, def, v);
                         out.push(PropertyInfo {
                             id: PropId::Cam(c),
-                            min: mn,
-                            max: mx,
-                            step: if step == 0 { 1 } else { step },
-                            default: def,
+                            min: lo,
+                            max: hi,
+                            step: st,
+                            default: def2,
                             caps_flags: caps,
-                            value: v,
+                            value: val,
                             flags: f,
                         });
                     }
@@ -460,14 +470,15 @@ pub(crate) fn read_properties(filter: &IBaseFilter) -> Vec<PropertyInfo> {
             for v in VID_PROPS {
                 if let Some((mn, mx, step, def, caps)) = iface.get_range(v as i32) {
                     if let Some((val, f)) = iface.get(v as i32) {
+                        let (lo, hi, st, def2, val2) = normalize_range(mn, mx, step, def, val);
                         out.push(PropertyInfo {
                             id: PropId::Vid(v),
-                            min: mn,
-                            max: mx,
-                            step: if step == 0 { 1 } else { step },
-                            default: def,
+                            min: lo,
+                            max: hi,
+                            step: st,
+                            default: def2,
                             caps_flags: caps,
-                            value: val,
+                            value: val2,
                             flags: f,
                         });
                     }
