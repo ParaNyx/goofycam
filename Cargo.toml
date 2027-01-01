@@ -1,6 +1,6 @@
 [package]
 name = "goofycam"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "GoofyCam — a friendly Windows webcam control panel (DirectShow hardware controls, Zoom, presets)."
 license = "MIT"
@@ -32,3 +32,4 @@ windows = { version = "=0.62.2", features = [
 [profile.release]
 opt-level = 2
 lto = "thin"
+# Static MSVC CRT is set in .cargo/config.toml (profile-rustflags is nightly-only).

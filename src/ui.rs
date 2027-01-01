@@ -675,8 +675,22 @@ impl AppState {
     }
 
     fn apply_digital_zoom(&mut self) {
+        // Only the digital-zoom row needs repainting (its drawn value text).
+        // Invalidating the whole main window on every drag tick repaints the
+        // header gradient + cards each time — that's the flicker. Compute
+        // the row rect from the slider's current position (client coords).
         unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let mut sr = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.dzoom_slider, &mut sr);
+            let mut wr = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut wr);
+            let rect = RECT {
+                left: sr.left - wr.left - self.sc(140),
+                top: sr.top - wr.top - self.sc(22),
+                right: sr.left - wr.left + self.sc(430),
+                bottom: sr.top - wr.top + self.sc(30),
+            };
+            let _ = InvalidateRect(Some(self.hwnd), Some(&rect), false);
         }
         self.invalidate_preview();
     }
@@ -1102,6 +1116,21 @@ extern "system" fn slider_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
+                // Double-buffered paint: compose into a memory DC, then blit
+                // once. Painting straight to the screen during a drag flashes
+                // the erase+redraw (visible flicker).
+                let mem = windows::Win32::Graphics::Gdi::CreateCompatibleDC(Some(hdc));
+                if mem.is_invalid() {
+                    let _ = EndPaint(hwnd, &ps);
+                    return LRESULT(0);
+                }
+                let bmp = windows::Win32::Graphics::Gdi::CreateCompatibleBitmap(
+                    hdc,
+                    (rc.right - rc.left).max(1),
+                    (rc.bottom - rc.top).max(1),
+                );
+                let old_bmp = SelectObject(mem, HGDIOBJ(bmp.0));
+                let hdc = mem;
                 // Transparent over the card: wash the whole client area with
                 // the card colour first (parent already paints card colour).
                 fill_rect_color(hdc, &rc, C_CARD);
@@ -1194,6 +1223,21 @@ extern "system" fn slider_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         let _ = DrawFocusRect(hdc, &fr);
                     }
                 }
+                // Blit the composed frame in one go, then clean up.
+                let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                    ps.hdc,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    Some(mem),
+                    rc.left,
+                    rc.top,
+                    SRCCOPY,
+                );
+                let _ = SelectObject(mem, old_bmp);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(mem);
                 let _ = EndPaint(hwnd, &mut ps);
                 LRESULT(0)
             }

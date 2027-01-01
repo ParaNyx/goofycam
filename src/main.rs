@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 //! GoofyCam — Windows webcam control panel.
 //!
 //! DirectShow-based: IAMCameraControl (Pan/Tilt/Roll/Zoom/Exposure/Iris/
