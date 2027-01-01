@@ -451,7 +451,23 @@ fn normalize_range(min: i32, max: i32, step: i32, default: i32, value: i32) -> (
 fn read_one_property(iface: &PropIface, id: PropId, index: i32) -> Option<PropertyInfo> {
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let range = iface.get_range(index)?;
-        let (value, flags) = iface.get(index)?;
+        // Some UVC drivers (notably Sunplus integrated cams) answer
+        // GetRange for a property like Zoom but fail Get() with
+        // E_NOTIMPL/E_FAIL. Requiring both used to silently DELETE the
+        // Zoom row entirely ("his cam should have zoom" — it does). Fall
+        // back to the range default as the current value and infer flags
+        // from the caps bitmask.
+        let (value, flags) = match iface.get(index) {
+            Some((v, f)) => (v, f),
+            None => (
+                range.3,
+                if range.4 & PropId::FLAG_AUTO != 0 && range.4 & PropId::FLAG_MANUAL != 0 {
+                    PropId::FLAG_MANUAL
+                } else {
+                    range.4 & 0x3
+                },
+            ),
+        };
         Some((range, value, flags))
     }));
     let ((mn, mx, step, def, caps), v, f) = read.ok()??;
@@ -979,34 +995,85 @@ pub(crate) fn set_format(filter: &IBaseFilter, fmt: &VideoFormat) -> bool {
             return false;
         }
         let cap_buf = vec![0u8; size as usize];
+        // Match in widening passes. The old exact (w,h,fps,subtype) match
+        // silently failed whenever the driver rounded the frame interval
+        // (e.g. advertises 29.97 as fps_x100=2997 while the saved label
+        // says 3000) — set_format returned false, the driver kept its
+        // 640x480 default, and the UI reported "requested 1080p, negotiated
+        // 640x480" forever.
         let mut chosen: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
-        for i in 0..count {
-            let mut mt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
-            let hr = comx::call3(
-                stream_cfg,
-                6,
-                i as usize,
-                &mut mt as *mut _ as usize,
-                cap_buf.as_ptr() as usize,
-            );
-            if hr.is_err() || mt.is_null() {
-                continue;
+        let mut fallback: Option<(*mut AM_MEDIA_TYPE, i64)> = None;
+        for pass in 0..3u8 {
+            for i in 0..count {
+                let mut mt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+                let hr = comx::call3(
+                    stream_cfg,
+                    6,
+                    i as usize,
+                    &mut mt as *mut _ as usize,
+                    cap_buf.as_ptr() as usize,
+                );
+                if hr.is_err() || mt.is_null() {
+                    continue;
+                }
+                let parsed = parse_media_format(&*mt, i as usize);
+                let Some(p) = parsed else {
+                    free_media_type(mt);
+                    continue;
+                };
+                if p.width != fmt.width || p.height != fmt.height {
+                    free_media_type(mt);
+                    continue;
+                }
+                let exact = p.fps_x100 == fmt.fps_x100 && p.subtype_fourcc == fmt.subtype_fourcc;
+                let size_subtype = p.subtype_fourcc == fmt.subtype_fourcc;
+                let hit = match pass {
+                    0 => exact,
+                    1 => size_subtype,
+                    _ => true, // any fps/subtype at this size
+                };
+                if hit {
+                    // Keep the first hit of this pass, but among same-size
+                    // candidates prefer the closest fps (pass 2 fallback).
+                    if pass < 2 {
+                        chosen = mt;
+                    } else {
+                        let score = (p.fps_x100 - fmt.fps_x100).abs();
+                        match &fallback {
+                            None => fallback = Some((mt, score)),
+                            Some((_, best)) if score < *best => {
+                                // old candidate freed below via replacement
+                                if let Some((old, _)) = fallback.take() {
+                                    free_media_type(old);
+                                }
+                                fallback = Some((mt, score));
+                            }
+                            _ => free_media_type(mt),
+                        }
+                    }
+                    if pass < 2 {
+                        break;
+                    }
+                } else {
+                    free_media_type(mt);
+                }
             }
-            let parsed = parse_media_format(&*mt, i as usize);
-            let matches = parsed
-                .as_ref()
-                .map(|p| {
-                    p.width == fmt.width
-                        && p.height == fmt.height
-                        && p.fps_x100 == fmt.fps_x100
-                        && p.subtype_fourcc == fmt.subtype_fourcc
-                })
-                .unwrap_or(false);
-            if matches {
-                chosen = mt;
+            if !chosen.is_null() {
+                crate::log_crash(&format!(
+                    "set_format: pass {} matched {}x{} for {}",
+                    pass, fmt.width, fmt.height, fmt.label()
+                ));
                 break;
             }
-            free_media_type(mt);
+        }
+        if chosen.is_null() {
+            if let Some((mt, _)) = fallback.take() {
+                chosen = mt;
+                crate::log_crash(&format!(
+                    "set_format: fallback (any fps) matched {}x{} for {}",
+                    fmt.width, fmt.height, fmt.label()
+                ));
+            }
         }
         if chosen.is_null() {
             comx::release(stream_cfg);
@@ -1296,6 +1363,42 @@ impl CaptureGraph {
                 connected = hr_first.is_ok();
             }
 
+            // Size verification after Strategy 1 (v0.1.12 fix for
+            // "requested 1920x1080, negotiated 640x480"): on Sunplus-class
+            // drivers the direct RGB24 ConnectDirect *succeeds* but the
+            // source pin down-negotiates to its small RGB mode, so strategy
+            // 2 (converter insertion at native res) never got a chance.
+            // If strategy 1 connected at the wrong size, disconnect and
+            // force the smart-connect path below; if that fails or also
+            // down-negotiates, restore the strategy-1 connection.
+            let mut strat1_type: Option<Box<AM_MEDIA_TYPE>> = None;
+            if connected {
+                let neg = negotiated_size(sg);
+                log_stage(
+                    &format!("negotiated-after-strategy1={}x{}", neg.0, neg.1),
+                    S_OK,
+                );
+                crate::log_crash(&format!(
+                    "graph build: strategy1 negotiated {}x{} (requested {}x{})",
+                    neg.0,
+                    neg.1,
+                    width.max(16),
+                    height.max(16)
+                ));
+                if neg != (width.max(16), height.max(16)) && neg.0 > 0 {
+                    // Remember the strategy-1 type so we can restore it.
+                    strat1_type = Some(Box::new(mt_rgb_prefer(width.max(16), height.max(16))));
+                    let _ = fg.Disconnect(&out_pin);
+                    let _ = fg.Disconnect(&sg_in);
+                    // Clear the RGB24 preference pin on the grabber so the
+                    // smart connect is free to insert a converter fed by the
+                    // source's native (MJPG) type at the requested size.
+                    let _ = comx::call1(sg, 4, std::ptr::null::<AM_MEDIA_TYPE>() as usize);
+                    connected = false;
+                    crate::log_crash("graph build: strategy1 down-negotiated; trying smart connect");
+                }
+            }
+
             // Strategy 2: smart Connect (IGraphBuilder slot 11) — inserts a
             // converter if needed. The RGB24 preference from strategy 1 is
             // still set on the grabber, so an inserted converter feeds RGB.
@@ -1313,6 +1416,26 @@ impl CaptureGraph {
                     // Best-effort cleanup of any half-connection.
                     let _ = fg.Disconnect(&out_pin);
                     let _ = fg.Disconnect(&sg_in);
+                }
+            }
+
+            // If the forced smart connect failed (or we never forced it
+            // because strategy 1 was fine) but strategy 1 down-negotiated,
+            // restore strategy 1 so we at least have a working preview at
+            // the lower size rather than no preview at all.
+            if !connected {
+                if let Some(saved) = strat1_type.as_ref() {
+                    let hr_pref = comx::call1(sg, 4, saved.as_ref() as *const AM_MEDIA_TYPE as usize);
+                    log_stage("restore SetMediaType(RGB24)", hr_pref);
+                    let hr2 = fg.ConnectDirect(&out_pin, &sg_in, Some(saved.as_ref() as *const AM_MEDIA_TYPE))
+                        .map(|_| S_OK)
+                        .unwrap_or_else(|e| e.code());
+                    log_stage("restore ConnectDirect(RGB24)", hr2);
+                    last_err = Some(hr2);
+                    connected = hr2.is_ok();
+                    if connected {
+                        crate::log_crash("graph build: restored strategy1 connection");
+                    }
                 }
             }
 
@@ -1603,6 +1726,55 @@ unsafe fn connect_smart(graph: &IFilterGraph2, out_pin: &IPin, in_pin: &IPin) ->
         out_pin.as_raw() as usize,
         in_pin.as_raw() as usize,
     )
+}
+
+/// Read the grabber's currently negotiated input size via
+/// GetConnectedMediaType (slot 5, caller-allocated AM_MEDIA_TYPE*).
+/// Returns (0,0) when not connected / unreadable. Frees only the
+/// CoTaskMem format block (same ownership rules as the readback in build).
+unsafe fn negotiated_size(sg: *mut c_void) -> (i32, i32) {
+    let mut conn = AM_MEDIA_TYPE::default();
+    let hr = comx::call1(sg, 5, &mut conn as *mut _ as usize);
+    if hr.is_err() {
+        return (0, 0);
+    }
+    let size = parse_media_format(&conn, 0)
+        .map(|f| (f.width, f.height))
+        .unwrap_or((0, 0));
+    if !conn.pbFormat.is_null() {
+        windows::Win32::System::Com::CoTaskMemFree(Some(conn.pbFormat as *const c_void));
+        conn.pbFormat = std::ptr::null_mut();
+    }
+    let _ = std::mem::replace(&mut conn.pUnk, std::mem::ManuallyDrop::new(None));
+    size
+}
+
+/// Build an owned RGB24 preference media type at (w,h). The format block
+/// is Box::leak'd Rust heap — it must NEVER be passed to CoTaskMemFree
+/// (that would corrupt the heap); reclaim it with Box::from_raw after use
+/// (or simply let the ~88 bytes leak per graph build, which is what the
+/// current restore path does). Used to restore the strategy-1 connection
+/// after a failed smart-connect retry.
+fn mt_rgb_prefer(w: i32, h: i32) -> AM_MEDIA_TYPE {
+    let mut vif = Box::new(VIDEOINFOHEADER::default());
+    vif.bmiHeader.biSize = 40;
+    vif.bmiHeader.biWidth = w.max(16);
+    vif.bmiHeader.biHeight = h.max(16);
+    vif.bmiHeader.biPlanes = 1;
+    vif.bmiHeader.biBitCount = 24;
+    vif.bmiHeader.biCompression = 0;
+    vif.bmiHeader.biSizeImage = (w.max(16) * 3 * h.max(16).max(16)) as u32;
+    vif.AvgTimePerFrame = 333333;
+    let pb = Box::leak(vif) as *mut VIDEOINFOHEADER as *mut u8;
+    let mut mt = AM_MEDIA_TYPE::default();
+    mt.majortype = MEDIATYPE_VIDEO;
+    mt.subtype = MEDIASUBTYPE_RGB24;
+    mt.formattype = FORMAT_VideoInfo;
+    mt.bFixedSizeSamples = windows::core::BOOL(1);
+    mt.lSampleSize = (w.max(16) * 3 * h.max(16).max(16)) as u32;
+    mt.cbFormat = std::mem::size_of::<VIDEOINFOHEADER>() as u32;
+    mt.pbFormat = pb;
+    mt
 }
 
 /// Remove now-unused VMR9-era constants (kept referenced to avoid dead-code

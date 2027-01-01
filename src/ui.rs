@@ -673,13 +673,17 @@ impl AppState {
             return;
         }
         let Some(bound) = &self.bound else { return };
+        // Clone the filter handle + name so the immutable borrow of
+        // self.bound ends before the &mut self re-apply below.
+        let filter = bound.filter.clone();
+        let cam_name = bound.friendly_name.clone();
         // Apply the selected format to the driver while stopped, on EVERY
         // start (not just device load): after a format-combo change the
         // handler stops the graph then calls us, and SetFormat must land
         // before build connects — otherwise the driver opens at its default
         // (observed: requested 1920x1080, negotiated 640x480).
         if let Some(fmt) = self.formats.get(self.selected_format).cloned() {
-            let applied = directshow::set_format(&bound.filter, &fmt);
+            let applied = directshow::set_format(&filter, &fmt);
             crate::log_crash(&format!(
                 "start_graph: set_format {} -> {}",
                 fmt.label(),
@@ -691,7 +695,7 @@ impl AppState {
             .get(self.selected_format)
             .map(|f| (f.width, f.height))
             .unwrap_or((640, 480));
-        match CaptureGraph::build(&bound.filter, w, h) {
+        match CaptureGraph::build(&filter, w, h) {
             Ok(graph) => {
                 self.graph = Some(graph);
                 let run_res = match self.graph.as_ref() {
@@ -701,6 +705,12 @@ impl AppState {
                 match run_res {
                     Ok(()) => {
                         self.running = true;
+                        // Re-apply saved hardware values AFTER the graph
+                        // starts running: UVC drivers reset controls to
+                        // defaults on stream start, which silently undid
+                        // the pre-start apply in load_selected_device
+                        // ("controls work but nothing persists").
+                        self.apply_saved_profile();
                         let g = match self.graph.as_ref() {
                             Some(g) => g,
                             None => return,
@@ -710,7 +720,7 @@ impl AppState {
                                 "Preview running — {}×{} {} (camera negotiated {}×{}; requested {}×{}).",
                                 g.video_width,
                                 g.video_height,
-                                bound.friendly_name,
+                                cam_name,
                                 g.video_width,
                                 g.video_height,
                                 w,
@@ -721,7 +731,7 @@ impl AppState {
                                 "Preview running — {}×{} {}.",
                                 g.video_width,
                                 g.video_height,
-                                bound.friendly_name
+                                cam_name
                             ));
                         }
                         set_text(self.startstop_btn, "Stop preview");
@@ -1971,7 +1981,10 @@ fn draw_auto_toggle(dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, on: bool
         let dpi = STATE.as_ref().map(|s| s.dpi).unwrap_or(96);
         let sc = |v: i32| (v * dpi as i32 / 96).max(1);
         let pill_h = sc(20);
-        let pill_w = (rc.right - rc.left).max(sc(28));
+        // Fixed switch-sized pill (not full button width: the pill used to
+        // span the whole 74px button, pushing the "Auto" text outside the
+        // button rect where it clipped).
+        let pill_w = sc(36).min((rc.right - rc.left).max(sc(28)));
         let pill_top = rc.top + ((rc.bottom - rc.top - pill_h) / 2).max(0);
         let pill = RECT {
             left: rc.left,
@@ -1979,12 +1992,19 @@ fn draw_auto_toggle(dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, on: bool
             right: rc.left + pill_w,
             bottom: pill_top + pill_h,
         };
+        // v0.1.12 restyle of the "white button" the user kept pointing at:
+        // that control is the per-property Auto pill. Previously the OFF
+        // pill fill (38,48,61) was nearly the card colour, so visually only
+        // the light-gray knob floated there — reading as a stray white
+        // button. Now the OFF pill has a clearly visible mid-tone fill and a
+        // DARK knob; the ON state keeps the accent pill with a light knob
+        // that is unmistakably inside the coloured pill.
         let fill = if disabled {
             C_BTNDISABLED
         } else if on {
             C_ACCENT_D
         } else {
-            (38, 48, 61)
+            (56, 68, 86)
         };
         // Erase the native button face first: the toggle only paints the
         // pill+knob+text, so whatever is outside them showed the light
@@ -2007,11 +2027,11 @@ fn draw_auto_toggle(dis: &windows::Win32::UI::Controls::DRAWITEMSTRUCT, on: bool
             bottom: knob_cy + knob_r,
         };
         let knob_fill = if disabled {
-            (110, 122, 136)
+            (88, 100, 116)
         } else if on {
             (240, 255, 250)
         } else {
-            (170, 184, 200)
+            (22, 30, 42)
         };
         rounded_fill(hdc, &knob, knob_fill, knob_r * 2);
         // "Auto" text beside the pill.
@@ -3123,7 +3143,19 @@ fn handle_hscroll(wparam: WPARAM, lparam: LPARAM) {
                 st.digital_zoom = z;
                 slider_set_pos(hwnd, z);
                 st.apply_digital_zoom();
-                if code == SCROLL_CMD_ENDSCROLL {
+                // Persist on every position-changing code, not just
+                // ENDSCROLL: keyboard adjustments (arrows/PageUp/Home/End)
+                // never send ENDSCROLL, so their values were lost on
+                // restart ("controls work but nothing persists").
+                if code == SCROLL_CMD_ENDSCROLL
+                    || code == SCROLL_CMD_THUMBTRACK
+                    || code == SCROLL_CMD_LINEUP
+                    || code == SCROLL_CMD_LINEDOWN
+                    || code == SCROLL_CMD_PAGEUP
+                    || code == SCROLL_CMD_PAGEDOWN
+                    || code == SCROLL_CMD_TOP
+                    || code == SCROLL_CMD_BOTTOM
+                {
                     st.save_profile();
                 }
                 return;
@@ -3133,16 +3165,19 @@ fn handle_hscroll(wparam: WPARAM, lparam: LPARAM) {
                     let pos = slider_get_pos(hwnd);
                     row.info.value = pos;
                     // Dragging/keyboard moves imply manual control: clear
-                    // Auto so the driver doesn't override the user's value.
+                    // Auto so the driver doesn't override the user's value —
+                    // but only when the driver actually supports manual
+                    // (caps bit). On auto-only properties forcing MANUAL
+                    // makes Set() fail and nothing persists.
                     let mut auto = row.auto;
-                    if code == SCROLL_CMD_THUMBTRACK
+                    let value_moving = code == SCROLL_CMD_THUMBTRACK
                         || code == SCROLL_CMD_LINEUP
                         || code == SCROLL_CMD_LINEDOWN
                         || code == SCROLL_CMD_PAGEUP
                         || code == SCROLL_CMD_PAGEDOWN
                         || code == SCROLL_CMD_TOP
-                        || code == SCROLL_CMD_BOTTOM
-                    {
+                        || code == SCROLL_CMD_BOTTOM;
+                    if value_moving && row.info.caps_flags & PropId::FLAG_MANUAL != 0 {
                         auto = false;
                         if row.auto {
                             row.auto = false;
@@ -3155,8 +3190,9 @@ fn handle_hscroll(wparam: WPARAM, lparam: LPARAM) {
                     }
                     // Live value readout (drawn in props WM_PAINT).
                     let _ = InvalidateRect(Some(st.props_hwnd), None, false);
-                    if code == SCROLL_CMD_ENDSCROLL {
-                        // persist on release
+                    // Persist on mouse release AND on any keyboard move
+                    // (keyboard never sends ENDSCROLL).
+                    if code == SCROLL_CMD_ENDSCROLL || value_moving {
                         st.save_profile();
                     }
                     break;
