@@ -89,6 +89,7 @@ const IDC_PRESET_NAME: i32 = 1019;
 const IDC_PROPS: i32 = 1013;
 const IDC_PROP_BASE: i32 = 2000;
 const PREVIEW_TIMER: usize = 1;
+const INIT_TIMER: usize = 2; // one-shot deferred device init (see wnd_proc)
 
 // custom slider notification codes (sent as WM_HSCROLL to the parent;
 // numeric values deliberately match the classic trackbar codes the
@@ -266,6 +267,9 @@ struct AppState {
     preset_name_edit: HWND,
     update_btn: HWND,
     update_url: Option<String>,
+    update_asset: Option<crate::update::ReleaseAsset>,
+    update_version: Option<String>,
+    update_busy: bool,
     startstop_btn: HWND,
     refresh_btn: HWND,
     reset_btn: HWND,
@@ -2020,7 +2024,33 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 LRESULT(0)
             }
             WM_TIMER => {
-                if wparam.0 == PREVIEW_TIMER {
+                if wparam.0 == INIT_TIMER {
+                    // One-shot deferred init: enumerate devices + auto-start
+                    // preview AFTER the window is visible and painting.
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        Some(hwnd),
+                        INIT_TIMER,
+                    );
+                    let init = std::panic::catch_unwind(|| unsafe {
+                        if let Some(st) = STATE.as_mut() {
+                            crate::log_crash("startup: deferred init (refresh_devices)");
+                            refresh_devices(st);
+                            if st.bound.is_some() && !st.running {
+                                st.start_graph();
+                            }
+                            layout(st);
+                            crate::log_crash("startup: deferred init complete");
+                        }
+                    });
+                    if init.is_err() {
+                        crate::log_crash("startup: deferred init panicked");
+                        if let Some(st) = STATE.as_mut() {
+                            st.set_status(
+                                "Couldn't finish starting up. See crash.log in %LOCALAPPDATA%\\GoofyCam for details.",
+                            );
+                        }
+                    }
+                } else if wparam.0 == PREVIEW_TIMER {
                     if let Some(st) = STATE.as_mut() {
                         st.tick_preview();
                     }
@@ -3091,40 +3121,169 @@ fn handle_mouse_wheel(wparam: WPARAM, _lparam: LPARAM) -> bool {
     }
 }
 
-/// Run the update check off the UI thread; result lands in the status bar.
-/// Clicking again (with a known newer version) opens the release page.
+fn set_update_button_text(st: &AppState, text: &str) {
+    set_text(st.update_btn, text);
+}
+
+/// Two-click in-app update flow:
+/// 1) Check for updates against GitHub Releases.
+/// 2) If a newer direct EXE is available, download + verify it, ask for
+///    confirmation, then replace this executable and relaunch via the
+///    detached helper in `update.rs`.
 fn check_updates_async(st: &mut AppState) {
+    if st.update_busy {
+        return;
+    }
+
+    if let (Some(asset), Some(version)) = (st.update_asset.clone(), st.update_version.clone()) {
+        st.update_busy = true;
+        set_update_button_text(st, "Updating…");
+        st.set_status("Downloading the update inside GoofyCam…");
+        let hwnd_raw = st.hwnd.0 as usize;
+        let fallback_url = st.update_url.clone();
+        std::thread::spawn(move || {
+            let prepared = crate::update::download_and_verify_update(&asset, &version);
+            match prepared {
+                Ok(staged) => unsafe {
+                    let confirmed = {
+                        let text: Vec<u16> = format!(
+                            "GoofyCam {version} is ready.\n\nInstall it now? The app will close, replace itself, and reopen."
+                        )
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                        let cap: Vec<u16> = "Update GoofyCam"
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                            None,
+                            PCWSTR(text.as_ptr()),
+                            PCWSTR(cap.as_ptr()),
+                            windows::Win32::UI::WindowsAndMessaging::MB_OKCANCEL
+                                | windows::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION,
+                        ) == windows::Win32::UI::WindowsAndMessaging::IDOK
+                    };
+                    if confirmed {
+                        match crate::update::install_staged_update(&staged) {
+                            Ok(()) => {
+                                crate::log_crash(&format!(
+                                    "update helper launched for v{version}; exiting for replacement"
+                                ));
+                                if let Some(state) = STATE.as_mut() {
+                                    state.update_busy = false;
+                                    state.save_profile();
+                                    state.stop_graph();
+                                }
+                                let _ = windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                                std::process::exit(0);
+                            }
+                            Err(e) => {
+                                crate::log_crash(&format!("update helper failed: {e}"));
+                                if let Some(state) = STATE.as_mut() {
+                                    if state.hwnd.0 as usize == hwnd_raw {
+                                        state.update_busy = false;
+                                        set_update_button_text(state, "Check for updates");
+                                        state.set_status(
+                                            "Couldn't start the in-app installer. Your current version is unchanged — try again, or open the release page from this button.",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(state) = STATE.as_mut() {
+                        if state.hwnd.0 as usize == hwnd_raw {
+                            state.update_busy = false;
+                            set_update_button_text(state, "Check for updates");
+                            state.set_status("Update cancelled. You're still on the current version.");
+                        }
+                    }
+                },
+                Err(e) => {
+                    crate::log_crash(&format!("update download/verification failed: {e}"));
+                    unsafe {
+                        if let Some(state) = STATE.as_mut() {
+                            if state.hwnd.0 as usize == hwnd_raw {
+                                state.update_busy = false;
+                                set_update_button_text(state, "Check for updates");
+                                if let Some(url) = fallback_url {
+                                    state.update_url = Some(url);
+                                    set_update_button_text(state, "Open release page");
+                                    state.set_status(
+                                        "Couldn't download the update inside GoofyCam. Press Open release page to get it from GitHub.",
+                                    );
+                                } else {
+                                    state.set_status(
+                                        "Couldn't download the update inside GoofyCam. Check your connection and try again.",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        return;
+    }
+
     if let Some(url) = st.update_url.clone() {
         crate::update::open_url(&url);
         st.set_status("Opening the GoofyCam release page…");
         return;
     }
+
+    st.update_busy = true;
+    set_update_button_text(st, "Checking…");
     st.set_status("Checking for updates…");
     let hwnd_raw = st.hwnd.0 as usize;
     std::thread::spawn(move || {
         let outcome = crate::update::check_for_updates();
-        let (msg, url) = match outcome {
-            crate::update::UpdateOutcome::UpToDate => (
-                format!("You're up to date (v{}).", crate::update::VERSION),
-                None,
-            ),
-            crate::update::UpdateOutcome::Available { version, url } => (
-                format!(
-                    "GoofyCam {version} is available — press Check for updates again to open the download page."
-                ),
-                Some(url),
-            ),
-            crate::update::UpdateOutcome::Failed(_) => (
-                "Couldn't check for updates right now. Check your connection and try again."
-                    .to_string(),
-                None,
-            ),
-        };
         unsafe {
             if let Some(state) = STATE.as_mut() {
-                if state.hwnd.0 as usize == hwnd_raw {
-                    state.update_url = url;
-                    state.set_status(&msg);
+                if state.hwnd.0 as usize != hwnd_raw {
+                    return;
+                }
+                state.update_busy = false;
+                set_update_button_text(state, "Check for updates");
+                match outcome {
+                    crate::update::UpdateOutcome::UpToDate => {
+                        state.update_url = None;
+                        state.update_asset = None;
+                        state.update_version = None;
+                        state.set_status(&format!(
+                            "You're up to date (v{}).",
+                            crate::update::VERSION
+                        ));
+                    }
+                    crate::update::UpdateOutcome::Available {
+                        version,
+                        release_url,
+                        asset,
+                    } => {
+                        state.update_url = Some(release_url);
+                        if asset.is_some() {
+                            state.update_version = Some(version.clone());
+                            state.update_asset = asset;
+                            set_update_button_text(state, "Install update");
+                            state.set_status(&format!(
+                                "GoofyCam {version} is available — press Install update to download and install it here."
+                            ));
+                        } else {
+                            state.update_asset = None;
+                            state.update_version = None;
+                            set_update_button_text(state, "Open release page");
+                            state.set_status(&format!(
+                                "GoofyCam {version} is available, but no direct EXE asset was found — press Open release page."
+                            ));
+                        }
+                    }
+                    crate::update::UpdateOutcome::Failed(_) => {
+                        state.update_asset = None;
+                        state.update_version = None;
+                        state.set_status(
+                            "Couldn't check for updates right now. Check your connection and try again.",
+                        );
+                    }
                 }
             }
         }
@@ -3383,6 +3542,24 @@ pub(crate) fn run() {
         )
         .unwrap_or_default();
 
+        // Null main window = RegisterClass/CreateWindow failed. Running on
+        // against a dead handle explains "click it, nothing happens".
+        if hwnd.0.is_null() {
+            crate::log_crash("main window creation failed (null HWND)");
+            show_fatal_dialog();
+            return;
+        }
+        crate::log_crash("startup: main window created");
+
+        // Show IMMEDIATELY, before creating ~20 controls and before any
+        // COM/driver calls. Previously ShowWindow ran at the very end of
+        // run(), after refresh_devices/bind/read_properties/start_graph —
+        // any fault there (real-camera drivers!) meant the window never
+        // appeared. Visible-first + deferred init (INIT_TIMER below) means
+        // even a driver fault leaves a running app with an error status.
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+
         dark_title_bar(hwnd);
 
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -3567,6 +3744,9 @@ pub(crate) fn run() {
             preset_name_edit,
             update_btn,
             update_url: None,
+            update_asset: None,
+            update_version: None,
+            update_busy: false,
             startstop_btn: startstop,
             refresh_btn,
             reset_btn,
@@ -3577,15 +3757,13 @@ pub(crate) fn run() {
 
         if let Some(st) = STATE.as_mut() {
             layout(st);
-            refresh_devices(st);
-            if st.bound.is_some() && !st.running {
-                st.start_graph();
-            }
-            layout(st);
         }
+        crate::log_crash("startup: controls created, entering message loop");
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
+        // Deferred init: device enumeration + preview auto-start happen on
+        // the first INIT_TIMER tick inside the message loop (window already
+        // visible). The PREVIEW_TIMER drives frame-refresh invalidations.
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), INIT_TIMER, 100, None);
         let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), PREVIEW_TIMER, 33, None);
 
         let mut msg = MSG::default();

@@ -21,7 +21,7 @@ mod update;
 /// Append a line to %LOCALAPPDATA%\GoofyCam\crash.log (best effort).
 /// In a GUI-subsystem app a panic is otherwise invisible — this makes any
 /// fault on a user's machine diagnosable after the fact.
-fn log_crash(msg: &str) {
+pub(crate) fn log_crash(msg: &str) {
     let path = std::env::var("LOCALAPPDATA")
         .ok()
         .map(|d| std::path::PathBuf::from(d).join("GoofyCam").join("crash.log"));
