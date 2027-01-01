@@ -848,9 +848,19 @@ unsafe fn format_is_top_down(mt: &AM_MEDIA_TYPE) -> bool {
 }
 
 /// Deep-copy an AM_MEDIA_TYPE (format block copied into CoTaskMem so the
-/// existing `free_media_type` matches; pUnk carried via a typed clone,
-/// which AddRefs exactly once for the copy's ownership).
+/// existing `free_media_type` matches).
+///
+/// HARDENED (crash on real hardware: deterministic AV in the post-connect
+/// candidate cleanup): `cbFormat`/`pbFormat` and `pUnk` come from driver
+/// memory and are NOT trusted here:
+/// - the copy length is capped (a bloated cbFormat previously over-read the
+///   driver's format block), and
+/// - `pUnk` is always nulled in the clone instead of AddRef-cloning whatever
+///   pointer the driver left in the struct (a garbage pUnk AVs in AddRef).
+/// The graph does not need pUnk for our connects (it carries an optional
+/// allocator/converter hint), and a null pUnk is always safe to pass/free.
 unsafe fn clone_media_type(m: &AM_MEDIA_TYPE) -> Option<Box<AM_MEDIA_TYPE>> {
+    const MAX_FORMAT_COPY: usize = 4096;
     let mut out = Box::new(AM_MEDIA_TYPE::default());
     out.majortype = m.majortype;
     out.subtype = m.subtype;
@@ -859,19 +869,17 @@ unsafe fn clone_media_type(m: &AM_MEDIA_TYPE) -> Option<Box<AM_MEDIA_TYPE>> {
     out.bTemporalCompression = m.bTemporalCompression;
     out.lSampleSize = m.lSampleSize;
     out.cbFormat = m.cbFormat;
+    // pUnk deliberately left null (see above) — never AddRef driver memory.
     if m.cbFormat > 0 && !m.pbFormat.is_null() {
+        if m.cbFormat as usize > MAX_FORMAT_COPY {
+            return None;
+        }
         let mem = windows::Win32::System::Com::CoTaskMemAlloc(m.cbFormat as usize);
         if mem.is_null() {
             return None;
         }
         std::ptr::copy_nonoverlapping(m.pbFormat, mem as *mut u8, m.cbFormat as usize);
         out.pbFormat = mem as *mut u8;
-    }
-    // pUnk is ManuallyDrop<Option<IUnknown>>; clone() AddRefs once and the
-    // clone is owned by `out` (Released by free_media_type_values).
-    let opt: &Option<CoreIUnknown> = &m.pUnk;
-    if let Some(u) = opt {
-        out.pUnk = std::mem::ManuallyDrop::new(Some(u.clone()));
     }
     Some(out)
 }
@@ -1353,11 +1361,15 @@ impl CaptureGraph {
                 eprintln!("[graphtest] negotiated grabber input {}x{} top_down={}", vw, vh, state.top_down.load(std::sync::atomic::Ordering::Relaxed));
             }
 
+            crate::log_crash("graph build: freeing candidate media types");
             // Free the native candidates now (connects done with them).
+            // These are our own clones (CoTaskMem format blocks, null pUnk),
+            // so this cannot touch driver memory.
             for (_, native) in candidates.drain(..) {
                 let mut b = native;
                 free_media_type_values(&mut b);
             }
+            crate::log_crash("graph build: candidates freed");
 
             crate::log_crash("graph build: connecting grabber->nullrenderer");
             let sg_out = find_output_pin(&grabber)?;
