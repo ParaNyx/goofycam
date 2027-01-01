@@ -5,6 +5,7 @@ target-*/
 
 # Dev screenshots / scratch
 goofycam-shot*.png
+GoofyCam-v*.zip
 *.bmp
 settings.json
 *.tmp
