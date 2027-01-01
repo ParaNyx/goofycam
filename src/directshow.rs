@@ -1157,6 +1157,28 @@ impl CaptureGraph {
                 return Err(format!("SampleGrabber SetCallback: 0x{:08X}", hr.0 as u32));
             }
 
+            // BufferCB contract (Microsoft docs): buffering must be enabled
+            // with SetBufferSamples(TRUE) or the grabber passes samples
+            // straight through and never invokes BufferCB. Without this the
+            // graph negotiates/connects and the camera LED turns on, but no
+            // frame ever reaches the preview ("Waiting for frames…" forever,
+            // and no dropped-frame log because the callback never runs).
+            // Slot 6 per ISampleGrabberVtbl (IUnknown 0-2, SetCallback 3,
+            // SetMediaType 4, GetConnectedMediaType 5, SetBufferSamples 6).
+            let hr_buf = comx::call1(sg, 6, 1usize);
+            log_stage("SampleGrabber SetBufferSamples(TRUE)", hr_buf);
+            crate::log_crash(&format!(
+                "graph build: SetBufferSamples(TRUE) hr=0x{:08X}",
+                hr_buf.0 as u32
+            ));
+            if hr_buf.is_err() {
+                comx::release(sg);
+                return Err(format!(
+                    "SampleGrabber SetBufferSamples: 0x{:08X}",
+                    hr_buf.0 as u32
+                ));
+            }
+
             if graph_debug() {
                 // NB: diagnostic enumeration of the source BEFORE the first
                 // Connect correlates with an AV inside the OBS driver's

@@ -601,6 +601,35 @@ impl AppState {
                 self.formats = formats;
                 self.selected_format = 0;
                 self.bound = Some(bound);
+                // Resolve the saved format BEFORE start_graph below.
+                // apply_saved_profile only updates selected_format, so it
+                // must run before the graph is built or startup always uses
+                // formats[0] (observed: saved 1920x1080, graph negotiated
+                // 640x480). Also apply IAMStreamConfig for the saved format
+                // while the graph is stopped so the driver opens at the
+                // requested resolution instead of its default.
+                if let Some(saved_label) = self
+                    .settings
+                    .cameras
+                    .get(&self.current_key())
+                    .map(|p| p.format_label.clone())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(idx) = self
+                        .formats
+                        .iter()
+                        .position(|f| f.label() == saved_label)
+                    {
+                        self.selected_format = idx;
+                    }
+                }
+                if let Some(fmt) = self.formats.get(self.selected_format).cloned() {
+                    crate::log_crash(&format!(
+                        "load_selected_device: applying format {} via IAMStreamConfig",
+                        fmt.label()
+                    ));
+                    let _ = directshow::set_format(&filter, &fmt);
+                }
                 self.refresh_rows(props);
                 crate::log_crash("load_selected_device: rows built; populating combos");
                 self.populate_format_combo();

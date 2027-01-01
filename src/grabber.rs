@@ -202,6 +202,11 @@ unsafe extern "system" fn buffer_cb_impl(
             rgb,
         });
     }
-    obj.state.frames_received.fetch_add(1, Ordering::Relaxed);
+    let received = obj.state.frames_received.fetch_add(1, Ordering::Relaxed) + 1;
+    if received == 1 {
+        crate::log_crash(&format!(
+            "grabber: first frame received ({w}x{h}, len={len})"
+        ));
+    }
     S_OK
 }
