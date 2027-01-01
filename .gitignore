@@ -1,0 +1,10 @@
+# Rust build output (main + any worker target dirs)
+target/
+target-*/
+**/target/
+
+# Dev screenshots / scratch
+goofycam-shot*.png
+*.bmp
+settings.json
+*.tmp
