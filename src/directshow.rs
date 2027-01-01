@@ -1188,42 +1188,19 @@ impl CaptureGraph {
             }
 
             // --- Connect source -> grabber (ordered strategies) -----------
-            // Strategy 0 (pin-to-pin, tried FIRST): IPin::Connect slot 3 on
-            // the output pin. Entry is logged BEFORE the call so an AV
-            // inside a driver is attributable to this exact stage.
+            // NOTE: raw IPin::Connect (pin-to-pin, no graph mediation) was
+            // previously tried FIRST here and AVs inside real UVC drivers
+            // (deterministic 0xC0000005 on hardware where the graph-mediated
+            // path works fine — see crash.log from affected machines: death
+            // always inside build(), after rows were built). All strategies
+            // below go through the filter graph manager, which is the only
+            // supported connection path for capture pins.
+            crate::log_crash("graph build: connecting source->grabber (graph-mediated)");
             let mut last_err: Option<HRESULT> = None;
             let mut connected = false;
-            {
-                // No pre-connect probes: QueryAccept/QueryPinInfo/QueryId
-                // probes added during diagnosis correlated with the AVs
-                // below (Softcam went from clean HRESULTs to AV after they
-                // were introduced). The minimal sequence — acquire pins,
-                // Connect — is what the known-clean runs used.
-                if graph_debug() {
-                    eprintln!("[graphtest] -> IPin::Connect(out->sg_in, NULL) [strategy pin-connect]");
-                }
-                let hr = comx::call2(
-                    out_pin.as_raw(),
-                    3,
-                    sg_in.as_raw() as usize,
-                    std::ptr::null::<AM_MEDIA_TYPE>() as usize,
-                );
-                log_stage("IPin::Connect(out->sg_in, NULL) [first]", hr);
-                last_err = Some(hr);
-                connected = hr.is_ok();
-                if !connected {
-                    // Refresh pins before graph-mediated attempts (a failed
-                    // Connect may leave the driver-side pin in a touched
-                    // state; fresh enumerations give clean objects).
-                    out_pin = find_capture_pin(source)?;
-                    sg_in = find_input_pin(&grabber)?;
-                }
-            }
 
-            // Fill native candidates now (only reached when strategy 0
-            // failed without AV'ing — enumeration is safe on drivers that
-            // survived strategy 0, and needed by strategies 1/5b).
-            if !connected && candidates.is_empty() {
+            // Fill native candidates up front (needed by strategies 1/5b).
+            if candidates.is_empty() {
                 candidates = enumerated_types(&out_pin);
                 candidates.sort_by_key(|(f, _)| {
                     ((f.width as i64 * f.height as i64) - (width.max(1) as i64 * height.max(1) as i64)).abs()
@@ -1323,48 +1300,9 @@ impl CaptureGraph {
                 connected = hr.is_ok();
             }
 
-            // Strategy 5: direct pin-to-pin IPin::Connect (slot 3). Some
-            // virtual-camera drivers only reveal formats through an actual
-            // connection and reject graph-mediated connects; IPin::Connect
-            // asks the OUTPUT pin to connect to the input pin directly
-            // (pmt=NULL negotiates inside the pins). Verified slots in
-            // IPinVtbl (strmif.h): QI0 AddRef1 Release2 Connect3
-            // ReceiveConnection4 Disconnect5 ConnectedTo6
-            // ConnectionMediaType7 QueryPinInfo8 QueryDirection9 QueryId10
-            // QueryAccept11 EnumMediaTypes12 QueryInternalConnections13
-            // EndOfStream14 BeginFlush15 EndFlush16 NewSegment17.
-            if !connected {
-                // Clear any pinned grabber preference first (SetMediaType
-                // with NULL is the documented "no preference" reset; ignore
-                // its result — several drivers return E_FAIL for it).
-                let _ = comx::call1(sg, 4, std::ptr::null::<AM_MEDIA_TYPE>() as usize);
-                let hr = comx::call2(
-                    out_pin.as_raw(),
-                    3,
-                    sg_in.as_raw() as usize,
-                    std::ptr::null::<AM_MEDIA_TYPE>() as usize,
-                );
-                log_stage("IPin::Connect(out->sg_in, NULL)", hr);
-                last_err = Some(hr);
-                connected = hr.is_ok();
-            }
-
-            // Strategy 5b: IPin::Connect with an explicit native/RGB type.
-            if !connected {
-                let try_mt = candidates.first().map(|(_, m)| m.as_ref() as *const AM_MEDIA_TYPE)
-                    .unwrap_or(std::ptr::null());
-                if !try_mt.is_null() {
-                    let hr = comx::call2(
-                        out_pin.as_raw(),
-                        3,
-                        sg_in.as_raw() as usize,
-                        try_mt as usize,
-                    );
-                    log_stage("IPin::Connect(native type)", hr);
-                    last_err = Some(hr);
-                    connected = hr.is_ok();
-                }
-            }
+            // (Strategies 5/5b — raw IPin::Connect — removed: they AV inside
+            // real UVC drivers. Graph-mediated connects above are the only
+            // supported path for capture pins.)
 
             if graph_debug() && connected {
                 // Post-connect dump only (see pre-connect comment): safe now
@@ -1386,6 +1324,7 @@ impl CaptureGraph {
                 ));
             }
             log_stage("Connect(source->grabber)", S_OK);
+            crate::log_crash("graph build: source->grabber connected");
 
             // Negotiated format tells us the real frame size + orientation.
             // NOTE: formattype may be VideoInfo2 here too — use the layout-
@@ -1420,6 +1359,7 @@ impl CaptureGraph {
                 free_media_type_values(&mut b);
             }
 
+            crate::log_crash("graph build: connecting grabber->nullrenderer");
             let sg_out = find_output_pin(&grabber)?;
             let nr_in = find_input_pin(&nullrend)?;
             {
