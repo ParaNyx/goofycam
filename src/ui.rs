@@ -580,19 +580,35 @@ impl AppState {
             self.set_status("No camera selected.");
             return;
         }
+        // Stage logging: on a machine with a real camera this pins down
+        // exactly which driver call kills the app, if any (crash.log).
+        crate::log_crash(&format!("load_selected_device[{index}]: bind"));
         match bind_device(index) {
             Ok(bound) => {
                 let filter = bound.filter.clone();
+                crate::log_crash("load_selected_device: read_properties");
                 let props = directshow::read_properties(&filter);
+                crate::log_crash(&format!(
+                    "load_selected_device: read_formats ({} props so far)",
+                    props.len()
+                ));
                 let formats = directshow::read_formats(&filter);
+                crate::log_crash(&format!(
+                    "load_selected_device: {} props, {} formats; building rows",
+                    props.len(),
+                    formats.len()
+                ));
                 self.formats = formats;
                 self.selected_format = 0;
                 self.bound = Some(bound);
                 self.refresh_rows(props);
+                crate::log_crash("load_selected_device: rows built; populating combos");
                 self.populate_format_combo();
                 self.apply_saved_profile();
                 self.refresh_preset_combo();
+                crate::log_crash("load_selected_device: starting graph");
                 self.start_graph();
+                crate::log_crash("load_selected_device: done");
             }
             Err(_e) => {
                 self.set_status(
@@ -985,17 +1001,27 @@ unsafe fn make_property_slider(
         w,
         h,
     );
+    if hwnd.0.is_null() {
+        return hwnd;
+    }
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
     let boxed = Box::into_raw(Box::new(SliderData {
-        min,
-        max,
+        min: lo,
+        max: hi,
         step: step.max(1),
-        value: value.clamp(min, max),
-        default: default.clamp(min, max),
+        value: value.clamp(lo, hi),
+        default: default.clamp(lo, hi),
         hot: false,
         pressed: false,
         focused: false,
     }));
-    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed as isize);
+    let prev = SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed as isize);
+    if prev != 0 {
+        // Defensive: a previous allocation should not exist for a fresh
+        // window, but never leak/overwrite one blindly (and never
+        // double-free it later via WM_DESTROY).
+        let _ = Box::from_raw(prev as *mut SliderData);
+    }
     hwnd
 }
 
@@ -1057,10 +1083,18 @@ unsafe fn slider_data(hwnd: HWND) -> *mut SliderData {
 }
 
 fn slider_set_pos(hwnd: HWND, v: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
     unsafe {
         let d = slider_data(hwnd);
         if !d.is_null() {
-            (*d).value = v.clamp((*d).min, (*d).max);
+            let (lo, hi) = if (*d).min <= (*d).max {
+                ((*d).min, (*d).max)
+            } else {
+                ((*d).max, (*d).min)
+            };
+            (*d).value = v.clamp(lo, hi);
         }
     }
     invalidate_hwnd(hwnd);

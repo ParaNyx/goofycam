@@ -440,8 +440,32 @@ const VID_PROPS: [VidCtrl; 10] = [
 /// break slider math (and `i32::clamp` panics when min > max).
 fn normalize_range(min: i32, max: i32, step: i32, default: i32, value: i32) -> (i32, i32, i32, i32, i32) {
     let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
-    let step = if step <= 0 { 1 } else { step };
+    let step = if step <= 0 { 1 } else { step.min(hi.saturating_sub(lo).max(1)) };
+    // A degenerate fixed-value range is valid (lo == hi); keep it rather
+    // than inventing a span, but never hand the UI an impossible range.
     (lo, hi, step, default.clamp(lo, hi), value.clamp(lo, hi))
+}
+
+/// Read one property with panic isolation: a single misbehaving driver call
+/// must not take down device loading (or the whole app) for the other 16.
+fn read_one_property(iface: &PropIface, id: PropId, index: i32) -> Option<PropertyInfo> {
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let range = iface.get_range(index)?;
+        let (value, flags) = iface.get(index)?;
+        Some((range, value, flags))
+    }));
+    let ((mn, mx, step, def, caps), v, f) = read.ok()??;
+    let (lo, hi, st, def2, val) = normalize_range(mn, mx, step, def, v);
+    Some(PropertyInfo {
+        id,
+        min: lo,
+        max: hi,
+        step: st,
+        default: def2,
+        caps_flags: caps,
+        value: val,
+        flags: f,
+    })
 }
 
 pub(crate) fn read_properties(filter: &IBaseFilter) -> Vec<PropertyInfo> {
@@ -449,39 +473,15 @@ pub(crate) fn read_properties(filter: &IBaseFilter) -> Vec<PropertyInfo> {
     unsafe {
         if let Some(iface) = query_prop_iface(filter, true) {
             for c in CAM_PROPS {
-                if let Some((mn, mx, step, def, caps)) = iface.get_range(c as i32) {
-                    if let Some((v, f)) = iface.get(c as i32) {
-                        let (lo, hi, st, def2, val) = normalize_range(mn, mx, step, def, v);
-                        out.push(PropertyInfo {
-                            id: PropId::Cam(c),
-                            min: lo,
-                            max: hi,
-                            step: st,
-                            default: def2,
-                            caps_flags: caps,
-                            value: val,
-                            flags: f,
-                        });
-                    }
+                if let Some(info) = read_one_property(&iface, PropId::Cam(c), c as i32) {
+                    out.push(info);
                 }
             }
         }
         if let Some(iface) = query_prop_iface(filter, false) {
             for v in VID_PROPS {
-                if let Some((mn, mx, step, def, caps)) = iface.get_range(v as i32) {
-                    if let Some((val, f)) = iface.get(v as i32) {
-                        let (lo, hi, st, def2, val2) = normalize_range(mn, mx, step, def, val);
-                        out.push(PropertyInfo {
-                            id: PropId::Vid(v),
-                            min: lo,
-                            max: hi,
-                            step: st,
-                            default: def2,
-                            caps_flags: caps,
-                            value: val2,
-                            flags: f,
-                        });
-                    }
+                if let Some(info) = read_one_property(&iface, PropId::Vid(v), v as i32) {
+                    out.push(info);
                 }
             }
         }
@@ -532,6 +532,15 @@ fn read_streamconfig_formats(filter: &IBaseFilter) -> Vec<VideoFormat> {
             &mut size as *mut _ as usize,
         );
         if hr.is_err() || size <= 0 || count <= 0 {
+            comx::release(stream_cfg);
+            return out;
+        }
+        // Some drivers report absurd capability sizes/counts. Cap both
+        // before allocating or looping: a legitimate VIDEO_STREAM_CONFIG_CAPS
+        // is well under 1 KiB and a real camera exposes far fewer than 256
+        // stream formats. Without this a hostile/buggy driver can force a
+        // huge allocation (or an effectively endless loop) during startup.
+        if size > 4096 || count > 256 {
             comx::release(stream_cfg);
             return out;
         }
@@ -957,7 +966,7 @@ pub(crate) fn set_format(filter: &IBaseFilter, fmt: &VideoFormat) -> bool {
             &mut count as *mut _ as usize,
             &mut size as *mut _ as usize,
         );
-        if hr.is_err() || size <= 0 {
+        if hr.is_err() || size <= 0 || size > 4096 || count <= 0 || count > 256 {
             comx::release(stream_cfg);
             return false;
         }
