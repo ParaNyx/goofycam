@@ -39,6 +39,10 @@ pub(crate) struct GrabberState {
     /// true when the negotiated format is already top-down (negative biHeight)
     pub top_down: AtomicBool,
     pub frames_received: AtomicU64,
+    /// Frames dropped because the delivered length didn't match the
+    /// negotiated RGB24 size (wrong negotiated format — see directshow.rs
+    /// strategy ordering). Logged once so "no preview" is never silent.
+    pub frames_dropped: AtomicU64,
 }
 
 impl GrabberState {
@@ -49,6 +53,7 @@ impl GrabberState {
             height: AtomicI32::new(height),
             top_down: AtomicBool::new(top_down),
             frames_received: AtomicU64::new(0),
+            frames_dropped: AtomicU64::new(0),
         }
     }
 }
@@ -160,6 +165,14 @@ unsafe extern "system" fn buffer_cb_impl(
     let stride = (wu * 3 + 3) & !3;
     let need = stride * hu;
     if (len as usize) < need {
+        // Wrong negotiated format (e.g. MJPG pass-through): count + log
+        // the first occurrence so this failure mode is never silent again.
+        let dropped = obj.state.frames_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped == 1 {
+            crate::log_crash(&format!(
+                "grabber: dropping frames with unexpected length (got {len}, expected >= {need} for {w}x{h} RGB24) — negotiated format is likely not RGB24"
+            ));
+        }
         return S_OK;
     }
     // Only read within the delivered buffer length (a driver negotiating a

@@ -1,6 +1,6 @@
 [package]
 name = "goofycam"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 description = "GoofyCam — a friendly Windows webcam control panel (DirectShow hardware controls, Zoom, presets)."
 license = "MIT"

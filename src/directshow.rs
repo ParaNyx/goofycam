@@ -1220,9 +1220,80 @@ impl CaptureGraph {
                 }
             }
 
-            // Strategy 1: grabber SetMediaType(source's own advertised type,
-            // subtype preserved) + ConnectDirect with that exact type.
+            // Strategy 1 (FIRST): RGB24 negotiation at the requested size.
+            // SetMediaType(RGB24) preference + explicit ConnectDirect makes
+            // the graph insert a converter (MJPG/YUY2 -> RGB24) when the
+            // source has no RGB mode — frames then arrive in the format the
+            // callback expects.
+            //
+            // History: native pass-through used to run FIRST here. It
+            // "connects" fine on MJPG/YUY2-only cameras — and then the
+            // grabber passes compressed frames through unchanged, which the
+            // RGB24 callback drops forever ("Waiting for frames…" with the
+            // camera light on, v0.1.7 field report). Native pass-through is
+            // now a late fallback only.
+            if !connected {
+                let (req_w, req_h) = (width.max(16), height.max(16));
+                let mut vif0 = VIDEOINFOHEADER::default();
+                vif0.bmiHeader.biSize = 40;
+                vif0.bmiHeader.biWidth = req_w;
+                vif0.bmiHeader.biHeight = req_h;
+                vif0.bmiHeader.biPlanes = 1;
+                vif0.bmiHeader.biBitCount = 24;
+                vif0.bmiHeader.biCompression = 0;
+                vif0.bmiHeader.biSizeImage = (req_w * 3 * req_h) as u32;
+                vif0.AvgTimePerFrame = 333333;
+                let mut mt_prefer = AM_MEDIA_TYPE::default();
+                mt_prefer.majortype = MEDIATYPE_VIDEO;
+                mt_prefer.subtype = MEDIASUBTYPE_RGB24;
+                mt_prefer.formattype = FORMAT_VideoInfo;
+                mt_prefer.bFixedSizeSamples = windows::core::BOOL(1);
+                mt_prefer.lSampleSize = (req_w * 3 * req_h) as u32;
+                mt_prefer.cbFormat = std::mem::size_of::<VIDEOINFOHEADER>() as u32;
+                mt_prefer.pbFormat = &mut vif0 as *mut VIDEOINFOHEADER as *mut u8;
+                let hr_pref = comx::call1(sg, 4, &mt_prefer as *const AM_MEDIA_TYPE as usize);
+                log_stage("SetMediaType(RGB24 preference)", hr_pref);
+                if hr_pref.is_err() {
+                    last_err = Some(hr_pref);
+                }
+                let hr_first = fg.ConnectDirect(&out_pin, &sg_in, Some(&mt_prefer as *const AM_MEDIA_TYPE))
+                    .map(|_| S_OK)
+                    .unwrap_or_else(|e| e.code());
+                mt_prefer.pbFormat = std::ptr::null_mut();
+                log_stage("ConnectDirect(RGB24 explicit) [first]", hr_first);
+                last_err = Some(hr_first);
+                connected = hr_first.is_ok();
+            }
+
+            // Strategy 2: smart Connect (IGraphBuilder slot 11) — inserts a
+            // converter if needed. The RGB24 preference from strategy 1 is
+            // still set on the grabber, so an inserted converter feeds RGB.
+            // Pins must belong to filters already in the graph (they do).
+            // Retry loop covers a partial first attempt leaving pins busy.
+            if !connected {
+                for attempt in 0..2 {
+                    let hr = connect_smart(&graph, &out_pin, &sg_in);
+                    log_stage(&format!("Connect(smart slot11) attempt{}", attempt + 1), hr);
+                    last_err = Some(hr);
+                    if hr.is_ok() {
+                        connected = true;
+                        break;
+                    }
+                    // Best-effort cleanup of any half-connection.
+                    let _ = fg.Disconnect(&out_pin);
+                    let _ = fg.Disconnect(&sg_in);
+                }
+            }
+
+            // Strategy 1b: native pass-through (source's own advertised
+            // type, subtype preserved). Connects on MJPG/YUY2-only cameras
+            // but delivers compressed frames the callback cannot use —
+            // last resort only (app still opens the camera; dropped frames
+            // are counted/logged by the callback).
             for (f, native) in candidates.iter().take(4) {
+                if connected {
+                    break;
+                }
                 let hr1 = comx::call1(sg, 4, native.as_ref() as *const AM_MEDIA_TYPE as usize);
                 log_stage(&format!("SetMediaType(native {}x{} sub={:08X})", f.width, f.height, f.subtype_fourcc), hr1);
                 if hr1.is_err() {
@@ -1238,25 +1309,6 @@ impl CaptureGraph {
                     break;
                 }
                 last_err = Some(hr2);
-            }
-
-            // Strategy 2: smart Connect (IGraphBuilder slot 11) — inserts a
-            // converter if needed. Pins must belong to filters already in
-            // the graph (they do: added above). Retry loop covers a partial
-            // first attempt leaving pins busy.
-            if !connected {
-                for attempt in 0..2 {
-                    let hr = connect_smart(&graph, &out_pin, &sg_in);
-                    log_stage(&format!("Connect(smart slot11) attempt{}", attempt + 1), hr);
-                    last_err = Some(hr);
-                    if hr.is_ok() {
-                        connected = true;
-                        break;
-                    }
-                    // Best-effort cleanup of any half-connection.
-                    let _ = fg.Disconnect(&out_pin);
-                    let _ = fg.Disconnect(&sg_in);
-                }
             }
 
             // Strategy 3: explicit RGB24 ConnectDirect at negotiated size.
@@ -1376,6 +1428,15 @@ impl CaptureGraph {
                     &mut conn.pUnk,
                     std::mem::ManuallyDrop::new(None),
                 );
+                crate::log_crash(&format!(
+                    "graph build: negotiated grabber input {}x{} subtype={:08X} top_down={}",
+                    vw,
+                    vh,
+                    conn.subtype.data1,
+                    state.top_down.load(std::sync::atomic::Ordering::Relaxed)
+                ));
+            } else {
+                crate::log_crash("graph build: GetConnectedMediaType failed; using requested size");
             }
             state.width.store(vw, std::sync::atomic::Ordering::Relaxed);
             state.height.store(vh, std::sync::atomic::Ordering::Relaxed);
