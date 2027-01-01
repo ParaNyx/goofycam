@@ -418,6 +418,17 @@ impl AppState {
         let cam: Vec<&PropertyInfo> = rest.iter().filter(|p| matches!(p.id, PropId::Cam(_))).collect();
         let img: Vec<&PropertyInfo> = rest.iter().filter(|p| matches!(p.id, PropId::Vid(_))).collect();
 
+        // No hardware Zoom on this camera (driver doesn't expose
+        // CameraControl_Zoom): say so explicitly instead of the Zoom row
+        // silently missing — Digital zoom below is the fallback.
+        if ordered.is_empty() {
+            self.section_headers.push((
+                y,
+                "ZOOM: NOT SUPPORTED BY THIS CAMERA — USE DIGITAL ZOOM BELOW".to_string(),
+            ));
+            y += self.sc(24);
+        }
+
         let mut idx = 0usize;
         for p in &ordered {
             let h = self.sc(58);
@@ -662,6 +673,19 @@ impl AppState {
             return;
         }
         let Some(bound) = &self.bound else { return };
+        // Apply the selected format to the driver while stopped, on EVERY
+        // start (not just device load): after a format-combo change the
+        // handler stops the graph then calls us, and SetFormat must land
+        // before build connects — otherwise the driver opens at its default
+        // (observed: requested 1920x1080, negotiated 640x480).
+        if let Some(fmt) = self.formats.get(self.selected_format).cloned() {
+            let applied = directshow::set_format(&bound.filter, &fmt);
+            crate::log_crash(&format!(
+                "start_graph: set_format {} -> {}",
+                fmt.label(),
+                applied
+            ));
+        }
         let (w, h) = self
             .formats
             .get(self.selected_format)
@@ -681,12 +705,25 @@ impl AppState {
                             Some(g) => g,
                             None => return,
                         };
-                        self.set_status(&format!(
-                            "Preview running — {}×{} {}.",
-                            g.video_width,
-                            g.video_height,
-                            bound.friendly_name
-                        ));
+                        if (g.video_width, g.video_height) != (w, h) {
+                            self.set_status(&format!(
+                                "Preview running — {}×{} {} (camera negotiated {}×{}; requested {}×{}).",
+                                g.video_width,
+                                g.video_height,
+                                bound.friendly_name,
+                                g.video_width,
+                                g.video_height,
+                                w,
+                                h
+                            ));
+                        } else {
+                            self.set_status(&format!(
+                                "Preview running — {}×{} {}.",
+                                g.video_width,
+                                g.video_height,
+                                bound.friendly_name
+                            ));
+                        }
                         set_text(self.startstop_btn, "Stop preview");
                         unsafe {
                             let _ = EnableWindow(self.startstop_btn, true);
@@ -2768,6 +2805,19 @@ extern "system" fn props_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            // CRITICAL (dead hardware controls on real cameras): property
+            // sliders and Auto toggles are children of THIS panel, so their
+            // WM_HSCROLL / WM_COMMAND notifications arrive here — not at the
+            // main window. Without forwarding they fall to DefWindowProc and
+            // set_property is never called (sliders move, nothing happens).
+            WM_HSCROLL => {
+                handle_hscroll(wparam, lparam);
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                handle_command(wparam, lparam);
+                LRESULT(0)
+            }
             WM_VSCROLL => {
                 handle_vscroll(wparam, lparam);
                 LRESULT(0)
